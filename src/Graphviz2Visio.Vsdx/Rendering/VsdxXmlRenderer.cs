@@ -17,10 +17,22 @@ using Graphviz2Visio.Vsdx.Validation;
 
 namespace Graphviz2Visio.Vsdx.Rendering
 {
-    public static class VsdxXmlRenderer
+    public static partial class VsdxXmlRenderer
     {
         private const string TemplateResourceName =
             "Graphviz2Visio.Vsdx.Templates.base-easy.vsdx";
+
+        private const string ConnectorMasterEntryResourceName =
+            "Graphviz2Visio.Vsdx.Templates.connector-master.xml";
+
+        private const string ConnectorMasterContentsResourceName =
+            "Graphviz2Visio.Vsdx.Templates.connector-master-contents.xml";
+
+        private const string MasterRelationshipType =
+            "http://schemas.microsoft.com/visio/2010/relationships/master";
+
+        private const string MastersRelationshipType =
+            "http://schemas.microsoft.com/visio/2010/relationships/masters";
 
         private const string PageRelationshipType =
             "http://schemas.microsoft.com/visio/2010/relationships/page";
@@ -203,6 +215,7 @@ namespace Graphviz2Visio.Vsdx.Rendering
             UpdateApplicationProperties(archive, pages);
             UpdateCoreProperties(archive);
             UpdateWindows(archive, pages[0]);
+            AddConnectorMaster(archive);
         }
 
         private static XDocument BuildPagesDocument(
@@ -272,71 +285,84 @@ namespace Graphviz2Visio.Vsdx.Rendering
             var shapes = new XElement(visio + "Shapes");
             root.Add(shapes);
 
-            int shapeId = 1;
+            int edgeCount = page.Graph.Edges.Count;
+            var connectionPoints = new Dictionary<EdgeInfo, int[]>();
+            var nodePoints = new Dictionary<string, List<Pt>>();
+            var acceptedRoutes = new List<IList<Pt>>();
+            for (int index = 0; index < page.Graph.Nodes.Count; index++)
+                nodePoints[page.Graph.Nodes[index].Id] = StandardConnectionPoints(page.Graph.Nodes[index]);
+
             var nodeShapeIds = new Dictionary<string, int>(StringComparer.Ordinal);
-            for (int index = 0; index < page.Graph.Edges.Count; index++)
-            {
-                EdgeInfo edge = page.Graph.Edges[index];
-                List<Pt> route = page.Routes[edge]
-                    .Select(point => Offset(point, page.OffsetX, page.OffsetY))
-                    .ToList();
-                shapes.Add(BuildEdgeShape(visio, shapeId++, index + 1, edge, route));
-            }
-
-            for (int index = 0; index < page.Graph.Edges.Count; index++)
-            {
-                EdgeInfo edge = page.Graph.Edges[index];
-                if (string.IsNullOrWhiteSpace(edge.Label))
-                    continue;
-
-                List<Pt> route = page.Routes[edge]
-                    .Select(point => Offset(point, page.OffsetX, page.OffsetY))
-                    .ToList();
-                Pt labelPosition = FindLabelPosition(
-                    edge,
-                    route,
-                    page.OffsetX,
-                    page.OffsetY,
-                    page.NodesById);
-                shapes.Add(BuildLabelShape(
-                    visio,
-                    shapeId++,
-                    index + 1,
-                    labelPosition,
-                    edge.Label.Trim()));
-            }
-
+            int firstNodeShapeId = edgeCount + 1;
             for (int index = 0; index < page.Graph.Nodes.Count; index++)
             {
-                NodeInfo node = page.Graph.Nodes[index];
-                int nodeShapeId = shapeId++;
-                nodeShapeIds[node.Id] = nodeShapeId;
-                shapes.Add(BuildNodeShape(
-                    visio,
-                    nodeShapeId,
-                    index + 1,
-                    node,
-                    page.OffsetX,
-                    page.OffsetY));
+                nodeShapeIds[page.Graph.Nodes[index].Id] = firstNodeShapeId + index;
             }
 
-            var connects = new XElement(visio + "Connects");
-            for (int index = 0; index < page.Graph.Edges.Count; index++)
+            for (int index = 0; index < edgeCount; index++)
             {
                 EdgeInfo edge = page.Graph.Edges[index];
-                int edgeShapeId = index + 1;
+                List<Pt> route = page.Routes[edge]
+                    .Select(point => Offset(point, page.OffsetX, page.OffsetY))
+                    .ToList();
+
                 int fromShapeId;
                 int toShapeId;
                 if (!nodeShapeIds.TryGetValue(edge.From ?? string.Empty, out fromShapeId) ||
                     !nodeShapeIds.TryGetValue(edge.To ?? string.Empty, out toShapeId))
                 {
                     throw new InvalidDataException(
-                        "Edge endpoints must resolve to node shapes before VSDX connections are written: " +
+                        "Edge endpoints must resolve to node shapes before VSDX edges are written: " +
                         edge.From + " -> " + edge.To);
                 }
 
-                connects.Add(BuildConnect(visio, edgeShapeId, "BeginX", 9, fromShapeId));
-                connects.Add(BuildConnect(visio, edgeShapeId, "EndX", 12, toShapeId));
+                NodeInfo fromNode = page.NodesById[edge.From ?? string.Empty];
+                NodeInfo toNode = page.NodesById[edge.To ?? string.Empty];
+                route = AlignRoute(route, fromNode, toNode, page.OffsetX, page.OffsetY);
+                int beginPoint = ResolveConnectionPoint(
+                    fromNode, route[0], page.OffsetX, page.OffsetY);
+                int endPoint = ResolveConnectionPoint(
+                    toNode, route[route.Count - 1], page.OffsetX, page.OffsetY);
+                route = SnapRouteEndpoint(route, fromNode, beginPoint, page.OffsetX, page.OffsetY, true);
+                route = SnapRouteEndpoint(route, toNode, endPoint, page.OffsetX, page.OffsetY, false);
+                connectionPoints[edge] = new[] { beginPoint, endPoint };
+
+                shapes.Add(BuildEdgeShape(
+                    visio,
+                    index + 1,
+                    index + 1,
+                    edge,
+                    route,
+                    fromShapeId,
+                    toShapeId,
+                    beginPoint,
+                    endPoint));
+            }
+
+            for (int index = 0; index < page.Graph.Nodes.Count; index++)
+            {
+                NodeInfo node = page.Graph.Nodes[index];
+                shapes.Add(BuildNodeShape(
+                    visio,
+                    nodeShapeIds[node.Id],
+                    index + 1,
+                    node,
+                    page.OffsetX,
+                    page.OffsetY,
+                    nodePoints[node.Id]));
+            }
+
+            var connects = new XElement(visio + "Connects");
+            for (int index = 0; index < edgeCount; index++)
+            {
+                EdgeInfo edge = page.Graph.Edges[index];
+                int edgeShapeId = index + 1;
+                int fromShapeId = nodeShapeIds[edge.From ?? string.Empty];
+                int toShapeId = nodeShapeIds[edge.To ?? string.Empty];
+
+                int[] edgePoints = connectionPoints[edge];
+                connects.Add(BuildConnect(visio, edgeShapeId, "BeginX", 9, fromShapeId, edgePoints[0]));
+                connects.Add(BuildConnect(visio, edgeShapeId, "EndX", 12, toShapeId, edgePoints[1]));
             }
             root.Add(connects);
 
@@ -348,7 +374,8 @@ namespace Graphviz2Visio.Vsdx.Rendering
             int edgeShapeId,
             string edgeCell,
             int edgePart,
-            int nodeShapeId)
+            int nodeShapeId,
+            int connectionPoint)
         {
             return new XElement(
                 visio + "Connect",
@@ -356,8 +383,8 @@ namespace Graphviz2Visio.Vsdx.Rendering
                 new XAttribute("FromCell", edgeCell),
                 new XAttribute("FromPart", edgePart),
                 new XAttribute("ToSheet", nodeShapeId),
-                new XAttribute("ToCell", "PinX"),
-                new XAttribute("ToPart", 3));
+                new XAttribute("ToCell", "Connections.X" + connectionPoint.ToString(CultureInfo.InvariantCulture)),
+                new XAttribute("ToPart", 99 + connectionPoint));
         }
 
         private static XElement BuildEdgeShape(
@@ -365,19 +392,21 @@ namespace Graphviz2Visio.Vsdx.Rendering
             int shapeId,
             int edgeIndex,
             EdgeInfo edge,
-            IList<Pt> route)
+            IList<Pt> route,
+            int fromShapeId,
+            int toShapeId,
+            int beginPoint,
+            int endPoint)
         {
             if (route.Count < 2)
                 throw new InvalidDataException("A routed edge must contain at least two points.");
 
             Pt begin = route[0];
             Pt end = route[route.Count - 1];
-            double dx = end.X - begin.X;
-            double dy = end.Y - begin.Y;
-            double angle = Math.Atan2(dy, dx);
-            double width = Math.Sqrt(dx * dx + dy * dy);
-            if (width < 0.000001)
-                width = 0.000001;
+            string fromSheet = "Sheet." + fromShapeId.ToString(CultureInfo.InvariantCulture);
+            string toSheet = "Sheet." + toShapeId.ToString(CultureInfo.InvariantCulture);
+            string beginFormula = ConnectionPointFormula(fromSheet, beginPoint);
+            string endFormula = ConnectionPointFormula(toSheet, endPoint);
 
             var shape = new XElement(
                 visio + "Shape",
@@ -385,31 +414,78 @@ namespace Graphviz2Visio.Vsdx.Rendering
                 new XAttribute("NameU", "Edge_" + edgeIndex.ToString("D4", CultureInfo.InvariantCulture)),
                 new XAttribute("Name", "Edge_" + edgeIndex.ToString("D4", CultureInfo.InvariantCulture)),
                 new XAttribute("Type", "Shape"),
+                new XAttribute("Master", "1"),
                 new XAttribute("LineStyle", "8"),
                 new XAttribute("FillStyle", "8"),
                 new XAttribute("TextStyle", "8"));
 
+            // Dynamic connector shape sheet: the begin and end points are driven by
+            // Visio walking glue, the transform cells are guarded formulas of the
+            // endpoints, and the trigger cells make Visio recalculate when a glued
+            // node moves. This is the cell set Visio itself writes for a connector
+            // created with the Connector tool.
             shape.Add(
-                Cell(visio, "PinX", (begin.X + end.X) / 2.0),
-                Cell(visio, "PinY", (begin.Y + end.Y) / 2.0),
-                Cell(visio, "Width", width),
-                Cell(visio, "Height", 0),
-                Cell(visio, "LocPinX", width / 2.0),
-                Cell(visio, "LocPinY", 0),
-                Cell(visio, "Angle", angle),
                 Cell(visio, "OneD", "1"),
-                Cell(visio, "BeginX", begin.X),
-                Cell(visio, "BeginY", begin.Y),
-                Cell(visio, "EndX", end.X),
-                Cell(visio, "EndY", end.Y),
-                Cell(visio, "LineColor", "#000000"),
+                Cell(visio, "BeginX", beginFormula, begin.X),
+                Cell(visio, "BeginY", beginFormula, begin.Y),
+                Cell(visio, "EndX", endFormula, end.X),
+                Cell(visio, "EndY", endFormula, end.Y),
+                Cell(visio, "PinX", "GUARD((BeginX+EndX)/2)", (begin.X + end.X) / 2.0),
+                Cell(visio, "PinY", "GUARD((BeginY+EndY)/2)", (begin.Y + end.Y) / 2.0),
+                Cell(visio, "Width", "GUARD(EndX-BeginX)", end.X - begin.X),
+                Cell(visio, "Height", "GUARD(EndY-BeginY)", end.Y - begin.Y),
+                Cell(visio, "LocPinX", "GUARD(Width*0.5)", (end.X - begin.X) / 2.0),
+                Cell(visio, "LocPinY", "GUARD(Height*0.5)", (end.Y - begin.Y) / 2.0),
+                Cell(visio, "Angle", "GUARD(0 deg)", 0),
+                Cell(visio, "FlipX", "GUARD(FALSE)", 0),
+                Cell(visio, "FlipY", "GUARD(FALSE)", 0),
+                Cell(visio, "BegTrigger", "_XFTRIGGER(" + fromSheet + "!EventXFMod)", 2),
+                Cell(visio, "EndTrigger", "_XFTRIGGER(" + toSheet + "!EventXFMod)", 2),
+                Cell(visio, "ObjType", "2"),
+                Cell(visio, "GlueType", "2"),
+                Cell(visio, "WalkPreference", "0"),
+                Cell(visio, "ShapePlowCode", "0"),
+                Cell(visio, "ConFixedCode", "0"),
+                Cell(visio, "ShapeRouteStyle", "1"),
+                Cell(visio, "NoAlignBox", "1"),
                 Cell(visio, "LineWeight", 0.018, "IN"),
-                Cell(visio, "LinePattern",
-                    string.Equals(edge.Style, "dashed", StringComparison.OrdinalIgnoreCase) ? "2" : "1"),
                 Cell(visio, "BeginArrow", "0"),
                 Cell(visio, "EndArrow", "4"),
                 Cell(visio, "BeginArrowSize", "2"),
                 Cell(visio, "EndArrowSize", "2"));
+
+            if (string.Equals(edge.Style, "dashed", StringComparison.OrdinalIgnoreCase))
+                shape.Add(Cell(visio, "LinePattern", "2"));
+
+            {
+                Pt textAnchor = FindTextAnchor(route);
+                double textPinX = textAnchor.X - begin.X;
+                double textPinY = textAnchor.Y - begin.Y;
+                const double textWidth = 0.26;
+                const double textHeight = 0.2;
+                shape.Add(
+                    Cell(visio, "TxtPinX", "SETATREF(Controls.TextPosition)", textPinX),
+                    Cell(visio, "TxtPinY", "SETATREF(Controls.TextPosition.Y)", textPinY),
+                    Cell(visio, "TxtLocPinX", "TxtWidth*0.5", textWidth / 2.0),
+                    Cell(visio, "TxtLocPinY", "TxtHeight*0.5", textHeight / 2.0),
+                    Cell(visio, "TxtAngle", "GUARD(0 deg)", 0),
+                    Cell(visio, "TxtWidth", "MAX(TEXTWIDTH(TheText),5*Char.Size)", textWidth),
+                    Cell(visio, "TxtHeight", "TEXTHEIGHT(TheText,TxtWidth)", textHeight),
+                    Cell(visio, "VerticalAlign", "1"),
+                    Cell(visio, "TextBkgnd", "RGB(255,255,255)+1", 16),
+                    Cell(visio, "TextBkgndTrans", "0%"));
+                shape.Add(new XElement(
+                    visio + "Section",
+                    new XAttribute("N", "Control"),
+                    new XElement(
+                        visio + "Row",
+                        new XAttribute("N", "TextPosition"),
+                        Cell(visio, "X", textPinX),
+                        Cell(visio, "Y", textPinY))));
+                shape.Add(TextFormatting(visio, 8.0));
+                shape.Add(ParagraphFormatting(visio));
+            }
+
 
             var geometry = new XElement(
                 visio + "Section",
@@ -419,40 +495,543 @@ namespace Graphviz2Visio.Vsdx.Rendering
                 Cell(visio, "NoLine", "0"),
                 Cell(visio, "NoShow", "0"));
 
-            double cos = Math.Cos(angle);
-            double sin = Math.Sin(angle);
+            // Geometry is expressed in the connector local frame, whose origin sits on
+            // the begin point and whose axes stay page aligned because Angle is guarded
+            // to zero. The first and last vertices are formulas of the endpoints so the
+            // visible line keeps touching both nodes even before Visio reroutes it.
             for (int index = 0; index < route.Count; index++)
             {
-                double pointDx = route[index].X - begin.X;
-                double pointDy = route[index].Y - begin.Y;
-                double localX = pointDx * cos + pointDy * sin;
-                double localY = -pointDx * sin + pointDy * cos;
-                geometry.Add(new XElement(
+                bool isFirst = index == 0;
+                bool isLast = index == route.Count - 1;
+                double localX = route[index].X - begin.X;
+                double localY = route[index].Y - begin.Y;
+
+                var row = new XElement(
                     visio + "Row",
-                    new XAttribute("T", index == 0 ? "MoveTo" : "LineTo"),
-                    new XAttribute("IX", index + 1),
-                    Cell(visio, "X", localX),
-                    Cell(visio, "Y", localY)));
+                    new XAttribute("T", isFirst ? "MoveTo" : "LineTo"),
+                    new XAttribute("IX", index + 1));
+
+                if (isFirst)
+                    row.Add(Cell(visio, "X", "0", 0.0), Cell(visio, "Y", "0", 0.0));
+                else if (isLast)
+                    row.Add(
+                        Cell(visio, "X", "Width", localX),
+                        Cell(visio, "Y", "Height", localY));
+                else
+                    row.Add(Cell(visio, "X", localX), Cell(visio, "Y", localY));
+
+                geometry.Add(row);
             }
+
             shape.Add(geometry);
-            shape.Add(new XElement(
-                visio + "Section",
-                new XAttribute("N", "ShapeLayout"),
-                new XElement(
-                    visio + "Row",
-                    new XAttribute("IX", "0"),
-                    Cell(visio, "ConFixedCode", "1"),
-                    Cell(visio, "ShapeRouteStyle", "1"))));
+
+            if (!string.IsNullOrWhiteSpace(edge.Label))
+                shape.Add(new XElement(visio + "Text", NormalizeText(edge.Label.Trim())));
+
             return shape;
         }
 
+        private static Pt FindTextAnchor(IList<Pt> route)
+        {
+            int bestIndex = 0;
+            double bestLength = -1.0;
+            for (int index = 0; index + 1 < route.Count; index++)
+            {
+                double dx = route[index + 1].X - route[index].X;
+                double dy = route[index + 1].Y - route[index].Y;
+                double length = Math.Sqrt(dx * dx + dy * dy);
+                if (length > bestLength)
+                {
+                    bestLength = length;
+                    bestIndex = index;
+                }
+            }
+
+            return new Pt(
+                (route[bestIndex].X + route[bestIndex + 1].X) / 2.0,
+                (route[bestIndex].Y + route[bestIndex + 1].Y) / 2.0);
+        }
+        private static int ResolveConnectionPoint(
+            NodeInfo node,
+            Pt point,
+            double offsetX,
+            double offsetY)
+        {
+            double centerX = node.Cx + offsetX;
+            double centerY = node.Cy + offsetY;
+            double dx = point.X - centerX;
+            double dy = point.Y - centerY;
+            double halfWidth = Math.Max(node.W / 2.0, 0.000001);
+            double halfHeight = Math.Max(node.H / 2.0, 0.000001);
+
+            if (Math.Abs(dy) / halfHeight >= Math.Abs(dx) / halfWidth)
+                return dy >= 0 ? 1 : 2;
+
+            return dx >= 0 ? 4 : 3;
+        }
+
+        private static Pt PortPoint(
+            NodeInfo node,
+            int connectionPoint,
+            double offsetX,
+            double offsetY)
+        {
+            double centerX = node.Cx + offsetX;
+            double centerY = node.Cy + offsetY;
+            switch (connectionPoint)
+            {
+                case 1:
+                    return new Pt(centerX, centerY + node.H / 2.0);
+                case 2:
+                    return new Pt(centerX, centerY - node.H / 2.0);
+                case 3:
+                    return new Pt(centerX - node.W / 2.0, centerY);
+                default:
+                    return new Pt(centerX + node.W / 2.0, centerY);
+            }
+        }
+
+        private static bool IsVerticalPort(int connectionPoint)
+        {
+            return connectionPoint == 1 || connectionPoint == 2;
+        }
+
+        private static bool SharesAxis(Pt first, Pt second)
+        {
+            return Math.Abs(first.X - second.X) < 0.0001 || Math.Abs(first.Y - second.Y) < 0.0001;
+        }
+
+        private static List<Pt> SnapRouteEndpoint(
+            List<Pt> route,
+            NodeInfo node,
+            int connectionPoint,
+            double offsetX,
+            double offsetY,
+            bool atStart)
+        {
+            if (route.Count < 2)
+                return route;
+
+            Pt target = PortPoint(node, connectionPoint, offsetX, offsetY);
+            var result = new List<Pt>(route);
+            if (atStart)
+            {
+                Pt next = result[1];
+                result[0] = target;
+                if (!SharesAxis(target, next))
+                {
+                    result.Insert(1, IsVerticalPort(connectionPoint)
+                        ? new Pt(target.X, next.Y)
+                        : new Pt(next.X, target.Y));
+                }
+            }
+            else
+            {
+                int last = result.Count - 1;
+                Pt previous = result[last - 1];
+                result[last] = target;
+                if (!SharesAxis(previous, target))
+                {
+                    result.Insert(last, IsVerticalPort(connectionPoint)
+                        ? new Pt(target.X, previous.Y)
+                        : new Pt(previous.X, target.Y));
+                }
+            }
+
+            return RemoveDuplicatePoints(result);
+        }
+
+        private static List<Pt> RemoveDuplicatePoints(List<Pt> route)
+        {
+            var result = new List<Pt> { route[0] };
+            for (int index = 1; index < route.Count; index++)
+            {
+                Pt previous = result[result.Count - 1];
+                Pt current = route[index];
+                if (Math.Abs(previous.X - current.X) > 0.0001 || Math.Abs(previous.Y - current.Y) > 0.0001)
+                    result.Add(current);
+            }
+
+            return result;
+        }
+
+        private static string ConnectionPointFormula(string nodeSheet, int connectionPoint)
+        {
+            string index = connectionPoint.ToString(CultureInfo.InvariantCulture);
+            return "PAR(PNT(" + nodeSheet + "!Connections.X" + index + "," +
+                nodeSheet + "!Connections.Y" + index + "))";
+        }
+
+        private static XElement ConnectionsSection(
+            XNamespace visio,
+            double width,
+            double height,
+            IList<Pt> connectionPointList)
+        {
+            var section = new XElement(
+                visio + "Section",
+                new XAttribute("N", "Connection"),
+                ConnectionRow(visio, 1, "Width*0.5", width / 2.0, "Height", height),
+                ConnectionRow(visio, 2, "Width*0.5", width / 2.0, "0", 0.0),
+                ConnectionRow(visio, 3, "0", 0.0, "Height*0.5", height / 2.0),
+                ConnectionRow(visio, 4, "Width", width, "Height*0.5", height / 2.0));
+
+            for (int index = 4; index < connectionPointList.Count; index++)
+            {
+                Pt point = connectionPointList[index];
+                section.Add(ConnectionRow(
+                    visio,
+                    index + 1,
+                    Format(point.X),
+                    point.X,
+                    Format(point.Y),
+                    point.Y));
+            }
+
+            return section;
+        }
+
+        private static List<Pt> StandardConnectionPoints(NodeInfo node)
+        {
+            double width = Math.Max(node.W, 0.000001);
+            double height = Math.Max(node.H, 0.000001);
+            return new List<Pt>
+            {
+                new Pt(width / 2.0, height),
+                new Pt(width / 2.0, 0.0),
+                new Pt(0.0, height / 2.0),
+                new Pt(width, height / 2.0)
+            };
+        }
+
+        private static int RegisterConnectionPoint(
+            IDictionary<string, List<Pt>> nodePoints,
+            NodeInfo node,
+            Pt pagePoint,
+            double offsetX,
+            double offsetY)
+        {
+            double localX = pagePoint.X - (node.Cx + offsetX - node.W / 2.0);
+            double localY = pagePoint.Y - (node.Cy + offsetY - node.H / 2.0);
+            List<Pt> points = nodePoints[node.Id];
+            for (int index = 0; index < points.Count; index++)
+            {
+                if (Math.Abs(points[index].X - localX) < 0.000001 &&
+                    Math.Abs(points[index].Y - localY) < 0.000001)
+                {
+                    return index + 1;
+                }
+            }
+
+            points.Add(new Pt(localX, localY));
+            return points.Count;
+        }
+
+        private static bool OverlapsOtherRoutes(
+            IList<Pt> candidate,
+            IEnumerable<IList<Pt>> existingRoutes,
+            IList<IList<Pt>> acceptedRoutes)
+        {
+            if (acceptedRoutes != null)
+            {
+                foreach (IList<Pt> other in acceptedRoutes)
+                {
+                    if (SegmentsOverlap(candidate, other))
+                        return true;
+                }
+            }
+
+            if (existingRoutes != null)
+            {
+                foreach (IList<Pt> other in existingRoutes)
+                {
+                    if (SegmentsOverlap(candidate, other))
+                        return true;
+                }
+            }
+
+            return false;
+        }
+
+        private static bool SegmentsOverlap(IList<Pt> left, IList<Pt> right)
+        {
+            const double tolerance = 0.05;
+            for (int i = 0; i + 1 < left.Count; i++)
+            {
+                for (int j = 0; j + 1 < right.Count; j++)
+                {
+                    Pt a = left[i];
+                    Pt b = left[i + 1];
+                    Pt c = right[j];
+                    Pt d = right[j + 1];
+
+                    bool verticalA = Math.Abs(a.X - b.X) < 0.0001;
+                    bool verticalB = Math.Abs(c.X - d.X) < 0.0001;
+                    if (verticalA && verticalB && Math.Abs(a.X - c.X) < tolerance)
+                    {
+                        double aLow = Math.Min(a.Y, b.Y);
+                        double aHigh = Math.Max(a.Y, b.Y);
+                        double bLow = Math.Min(c.Y, d.Y);
+                        double bHigh = Math.Max(c.Y, d.Y);
+                        if (Math.Min(aHigh, bHigh) - Math.Max(aLow, bLow) > tolerance)
+                            return true;
+                    }
+
+                    bool horizontalA = Math.Abs(a.Y - b.Y) < 0.0001;
+                    bool horizontalB = Math.Abs(c.Y - d.Y) < 0.0001;
+                    if (horizontalA && horizontalB && Math.Abs(a.Y - c.Y) < tolerance)
+                    {
+                        double aLow = Math.Min(a.X, b.X);
+                        double aHigh = Math.Max(a.X, b.X);
+                        double bLow = Math.Min(c.X, d.X);
+                        double bHigh = Math.Max(c.X, d.X);
+                        if (Math.Min(aHigh, bHigh) - Math.Max(aLow, bLow) > tolerance)
+                            return true;
+                    }
+                }
+            }
+
+            return false;
+        }
+        private static List<Pt> OptimizeRoute(
+            List<Pt> route,
+            NodeInfo fromNode,
+            NodeInfo toNode,
+            IList<NodeInfo> nodes,
+            double offsetX,
+            double offsetY,
+            IEnumerable<IList<Pt>> existingRoutes,
+            IList<IList<Pt>> acceptedRoutes)
+        {
+            if (string.Equals(fromNode.Id, toNode.Id, StringComparison.Ordinal))
+                return AlignRoute(route, fromNode, toNode, offsetX, offsetY);
+
+            const double margin = 0.18;
+            double fromLeft = fromNode.Cx + offsetX - fromNode.W / 2.0;
+            double fromRight = fromNode.Cx + offsetX + fromNode.W / 2.0;
+            double fromBottom = fromNode.Cy + offsetY - fromNode.H / 2.0;
+            double fromTop = fromNode.Cy + offsetY + fromNode.H / 2.0;
+            double toLeft = toNode.Cx + offsetX - toNode.W / 2.0;
+            double toRight = toNode.Cx + offsetX + toNode.W / 2.0;
+            double toBottom = toNode.Cy + offsetY - toNode.H / 2.0;
+            double toTop = toNode.Cy + offsetY + toNode.H / 2.0;
+
+            double overlapLeft = Math.Max(fromLeft, toLeft);
+            double overlapRight = Math.Min(fromRight, toRight);
+            bool verticalPreference =
+                Math.Abs(toNode.Cy - fromNode.Cy) >= Math.Abs(toNode.Cx - fromNode.Cx);
+
+            if (verticalPreference && overlapRight - overlapLeft > 0.05)
+            {
+                double corridorX = Math.Min(
+                    Math.Max(toNode.Cx + offsetX, overlapLeft + margin),
+                    overlapRight - margin);
+                double startY = toNode.Cy < fromNode.Cy ? fromBottom : fromTop;
+                double endY = toNode.Cy < fromNode.Cy ? toTop : toBottom;
+
+                if (!IsCorridorBlocked(nodes, fromNode, toNode, corridorX, startY, endY, margin, offsetX, offsetY))
+                {
+                    var verticalCandidate = new List<Pt>
+                    {
+                        new Pt(corridorX, startY),
+                        new Pt(corridorX, endY)
+                    };
+                    if (!OverlapsOtherRoutes(verticalCandidate, existingRoutes, acceptedRoutes))
+                        return verticalCandidate;
+                }
+            }
+
+            double overlapBottom = Math.Max(fromBottom, toBottom);
+            double overlapTop = Math.Min(fromTop, toTop);
+            if (!verticalPreference && overlapTop - overlapBottom > 0.05)
+            {
+                double corridorY = Math.Min(
+                    Math.Max(toNode.Cy + offsetY, overlapBottom + margin),
+                    overlapTop - margin);
+                double startX = toNode.Cx < fromNode.Cx ? fromLeft : fromRight;
+                double endX = toNode.Cx < fromNode.Cx ? toRight : toLeft;
+
+                if (!IsHorizontalCorridorBlocked(nodes, fromNode, toNode, corridorY, startX, endX, margin, offsetX, offsetY))
+                {
+                    var horizontalCandidate = new List<Pt>
+                    {
+                        new Pt(startX, corridorY),
+                        new Pt(endX, corridorY)
+                    };
+                    if (!OverlapsOtherRoutes(horizontalCandidate, existingRoutes, acceptedRoutes))
+                        return horizontalCandidate;
+                }
+            }
+
+            return AlignRoute(route, fromNode, toNode, offsetX, offsetY);
+        }
+
+        private static bool IsCorridorBlocked(
+            IList<NodeInfo> nodes,
+            NodeInfo fromNode,
+            NodeInfo toNode,
+            double corridorX,
+            double startY,
+            double endY,
+            double margin,
+            double offsetX,
+            double offsetY)
+        {
+            double lowY = Math.Min(startY, endY);
+            double highY = Math.Max(startY, endY);
+            foreach (NodeInfo node in nodes)
+            {
+                if (string.Equals(node.Id, fromNode.Id, StringComparison.Ordinal) ||
+                    string.Equals(node.Id, toNode.Id, StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                double nodeLeft = node.Cx - node.W / 2.0;
+                double nodeRight = node.Cx + node.W / 2.0;
+                double nodeBottom = node.Cy - node.H / 2.0;
+                double nodeTop = node.Cy + node.H / 2.0;
+                if (corridorX > nodeLeft - margin && corridorX < nodeRight + margin &&
+                    highY > nodeBottom - margin && lowY < nodeTop + margin)
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        private static bool IsHorizontalCorridorBlocked(
+            IList<NodeInfo> nodes,
+            NodeInfo fromNode,
+            NodeInfo toNode,
+            double corridorY,
+            double startX,
+            double endX,
+            double margin,
+            double offsetX,
+            double offsetY)
+        {
+            double lowX = Math.Min(startX, endX);
+            double highX = Math.Max(startX, endX);
+            foreach (NodeInfo node in nodes)
+            {
+                if (string.Equals(node.Id, fromNode.Id, StringComparison.Ordinal) ||
+                    string.Equals(node.Id, toNode.Id, StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                double nodeLeft = node.Cx - node.W / 2.0;
+                double nodeRight = node.Cx + node.W / 2.0;
+                double nodeBottom = node.Cy - node.H / 2.0;
+                double nodeTop = node.Cy + node.H / 2.0;
+                if (corridorY > nodeBottom - margin && corridorY < nodeTop + margin &&
+                    highX > nodeLeft - margin && lowX < nodeRight + margin)
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+        private static List<Pt> AlignRoute(
+            List<Pt> route,
+            NodeInfo fromNode,
+            NodeInfo toNode,
+            double offsetX,
+            double offsetY)
+        {
+            var working = new List<Pt>(route);
+            working = SnapEndpoint(working, fromNode, offsetX, offsetY, true);
+            working = SnapEndpoint(working, toNode, offsetX, offsetY, false);
+            return working;
+        }
+
+        private static List<Pt> SnapEndpoint(
+            List<Pt> route,
+            NodeInfo node,
+            double offsetX,
+            double offsetY,
+            bool atStart)
+        {
+            if (route.Count < 3)
+                return route;
+
+            double left = node.Cx + offsetX - node.W / 2.0;
+            double right = node.Cx + offsetX + node.W / 2.0;
+            double bottom = node.Cy + offsetY - node.H / 2.0;
+            double top = node.Cy + offsetY + node.H / 2.0;
+
+            int last = atStart ? 0 : route.Count - 1;
+            int middle = atStart ? 1 : route.Count - 2;
+            int outer = atStart ? 2 : route.Count - 3;
+
+            Pt endpoint = route[last];
+            Pt corner = route[middle];
+            Pt anchor = route[outer];
+
+            double firstLength = Math.Abs(endpoint.X - corner.X) + Math.Abs(endpoint.Y - corner.Y);
+            double secondLength = Math.Abs(corner.X - anchor.X) + Math.Abs(corner.Y - anchor.Y);
+            if (firstLength > 0.5 || secondLength > 0.6)
+                return route;
+
+            bool onHorizontalSeam = Math.Abs(endpoint.Y - top) < 0.02 || Math.Abs(endpoint.Y - bottom) < 0.02;
+            bool onVerticalSeam = Math.Abs(endpoint.X - left) < 0.02 || Math.Abs(endpoint.X - right) < 0.02;
+
+            var result = new List<Pt>(route);
+            if (onHorizontalSeam && Math.Abs(endpoint.X - corner.X) < 0.0001)
+            {
+                double seamY = Math.Abs(endpoint.Y - top) < Math.Abs(endpoint.Y - bottom) ? top : bottom;
+                if (anchor.X >= left - 0.0001 && anchor.X <= right + 0.0001)
+                {
+                    result.RemoveAt(atStart ? 0 : result.Count - 1);
+                    result.RemoveAt(atStart ? 0 : result.Count - 1);
+                    result.Insert(atStart ? 0 : result.Count, new Pt(anchor.X, seamY));
+                }
+            }
+            else if (onVerticalSeam && Math.Abs(endpoint.Y - corner.Y) < 0.0001)
+            {
+                double seamX = Math.Abs(endpoint.X - left) < Math.Abs(endpoint.X - right) ? left : right;
+                if (anchor.Y >= bottom - 0.0001 && anchor.Y <= top + 0.0001)
+                {
+                    result.RemoveAt(atStart ? 0 : result.Count - 1);
+                    result.RemoveAt(atStart ? 0 : result.Count - 1);
+                    result.Insert(atStart ? 0 : result.Count, new Pt(seamX, anchor.Y));
+                }
+            }
+
+            return result;
+        }
+
+
+        private static XElement ConnectionRow(
+            XNamespace visio,
+            int index,
+            string xFormula,
+            double xValue,
+            string yFormula,
+            double yValue)
+        {
+            return new XElement(
+                visio + "Row",
+                new XAttribute("IX", (index - 1).ToString(CultureInfo.InvariantCulture)),
+                Cell(visio, "X", xFormula, xValue, "IN"),
+                Cell(visio, "Y", yFormula, yValue, "IN"),
+                Cell(visio, "DirX", 0.0, "IN"),
+                Cell(visio, "DirY", 0.0, "IN"),
+                Cell(visio, "Type", "0"),
+                Cell(visio, "AutoGen", "0"),
+                Cell(visio, "Prompt", ""));
+        }
         private static XElement BuildNodeShape(
             XNamespace visio,
             int shapeId,
             int nodeIndex,
             NodeInfo node,
             double offsetX,
-            double offsetY)
+            double offsetY,
+            IList<Pt> connectionPointList)
         {
             double centerX = node.Cx + offsetX;
             double centerY = node.Cy + offsetY;
@@ -494,6 +1073,7 @@ namespace Graphviz2Visio.Vsdx.Rendering
             shape.Add(shapeType == "diamond"
                 ? DiamondGeometry(visio, width, height)
                 : RectangleGeometry(visio, width, height));
+            shape.Add(ConnectionsSection(visio, width, height, connectionPointList));
             shape.Add(new XElement(visio + "Text", NormalizeText(node.Label ?? node.Id)));
             return shape;
         }
@@ -552,11 +1132,15 @@ namespace Graphviz2Visio.Vsdx.Rendering
             XNamespace visio,
             int shapeId,
             int edgeIndex,
+            int edgeShapeId,
             Pt position,
+            Pt offsetFromEdgePin,
             string text)
         {
             const double width = 0.32;
             const double height = 0.18;
+            string edgeSheet = "Sheet." + edgeShapeId.ToString(CultureInfo.InvariantCulture);
+
             var shape = new XElement(
                 visio + "Shape",
                 new XAttribute("ID", shapeId),
@@ -567,9 +1151,15 @@ namespace Graphviz2Visio.Vsdx.Rendering
                 new XAttribute("FillStyle", "0"),
                 new XAttribute("TextStyle", "7"));
 
+            // The label is offset from the connector pin instead of the page, so the
+            // Y/N text travels with the line when a node is moved.
             shape.Add(
-                Cell(visio, "PinX", position.X),
-                Cell(visio, "PinY", position.Y),
+                Cell(visio, "PinX",
+                    "GUARD(" + edgeSheet + "!PinX" + FormatOffset(offsetFromEdgePin.X) + ")",
+                    position.X),
+                Cell(visio, "PinY",
+                    "GUARD(" + edgeSheet + "!PinY" + FormatOffset(offsetFromEdgePin.Y) + ")",
+                    position.Y),
                 Cell(visio, "Width", width),
                 Cell(visio, "Height", height),
                 Cell(visio, "LocPinX", width / 2.0),
@@ -578,6 +1168,7 @@ namespace Graphviz2Visio.Vsdx.Rendering
                 Cell(visio, "LinePattern", "0"),
                 Cell(visio, "FillForegnd", "#FFFFFF"),
                 Cell(visio, "FillPattern", "1"),
+                Cell(visio, "ObjType", "4"),
                 Cell(visio, "VerticalAlign", "1"));
             shape.Add(TextFormatting(visio, 8.0));
             shape.Add(ParagraphFormatting(visio));
@@ -585,7 +1176,6 @@ namespace Graphviz2Visio.Vsdx.Rendering
             shape.Add(new XElement(visio + "Text", NormalizeText(text)));
             return shape;
         }
-
         private static XElement RectangleGeometry(
             XNamespace visio,
             double width,
@@ -972,6 +1562,134 @@ namespace Graphviz2Visio.Vsdx.Rendering
             document.Save(writer);
         }
 
+        private static XElement Cell(
+            XNamespace visio,
+            string name,
+            string formula,
+            double value,
+            string unit = null)
+        {
+            var cell = new XElement(
+                visio + "Cell",
+                new XAttribute("N", name),
+                new XAttribute("F", formula),
+                new XAttribute("V", Format(value)));
+            if (!string.IsNullOrWhiteSpace(unit))
+                cell.SetAttributeValue("U", unit);
+            return cell;
+        }
+
+        private static string FormatOffset(double value)
+        {
+            if (Math.Abs(value) < 0.000001)
+                return string.Empty;
+
+            string magnitude = Format(Math.Round(Math.Abs(value), 5));
+            return value > 0 ? " + " + magnitude : " - " + magnitude;
+        }
+        private static void AddConnectorMaster(ZipArchive archive)
+        {
+            string entry = StripXmlDeclaration(ReadEmbeddedText(ConnectorMasterEntryResourceName));
+            string contents = StripXmlDeclaration(ReadEmbeddedText(ConnectorMasterContentsResourceName));
+
+            entry = Regex.Replace(entry, "ID=\"2\"", "ID=\"1\"");
+            entry = Regex.Replace(entry, "r:id=\"rId[0-9]+\"", "r:id=\"rId1\"");
+
+            string mastersXml =
+                "<?xml version=\"1.0\" encoding=\"utf-8\"?>" +
+                "<Masters xmlns=\"http://schemas.microsoft.com/office/visio/2012/main\" " +
+                "xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" " +
+                "xml:space=\"preserve\">" + entry + "</Masters>";
+
+            string relsXml =
+                "<?xml version=\"1.0\" encoding=\"utf-8\"?>" +
+                "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">" +
+                "<Relationship Id=\"rId1\" Type=\"" + MasterRelationshipType + "\" Target=\"master1.xml\" />" +
+                "</Relationships>";
+
+            ReplaceXml(archive, "visio/masters/masters.xml", XDocument.Parse(mastersXml));
+            ReplaceXml(archive, "visio/masters/master1.xml", XDocument.Parse(contents));
+            ReplaceXml(archive, "visio/masters/_rels/masters.xml.rels", XDocument.Parse(relsXml));
+
+            XDocument documentRelationships = LoadXml(archive, "visio/_rels/document.xml.rels");
+            XNamespace rel = PackageRelationshipNamespace;
+            bool linked = documentRelationships.Root
+                .Elements(rel + "Relationship")
+                .Any(element => string.Equals(
+                    (string)element.Attribute("Type"),
+                    MastersRelationshipType,
+                    StringComparison.Ordinal));
+            if (!linked)
+            {
+                var usedIds = new HashSet<string>(
+                    documentRelationships.Root
+                        .Elements(rel + "Relationship")
+                        .Select(element => (string)element.Attribute("Id") ?? string.Empty),
+                    StringComparer.Ordinal);
+                string id = "rIdMasters";
+                int suffix = 1;
+                while (usedIds.Contains(id))
+                {
+                    suffix++;
+                    id = "rIdMasters" + suffix.ToString(CultureInfo.InvariantCulture);
+                }
+
+                documentRelationships.Root.Add(new XElement(
+                    rel + "Relationship",
+                    new XAttribute("Id", id),
+                    new XAttribute("Type", MastersRelationshipType),
+                    new XAttribute("Target", "masters/masters.xml")));
+            }
+            ReplaceXml(archive, "visio/_rels/document.xml.rels", documentRelationships);
+
+            XDocument contentTypes = LoadXml(archive, "[Content_Types].xml");
+            XNamespace types = ContentTypeNamespace;
+            AddContentTypeOverride(contentTypes, types, "/visio/masters/masters.xml", "application/vnd.ms-visio.masters+xml");
+            AddContentTypeOverride(contentTypes, types, "/visio/masters/master1.xml", "application/vnd.ms-visio.master+xml");
+            ReplaceXml(archive, "[Content_Types].xml", contentTypes);
+        }
+
+        private static void AddContentTypeOverride(
+            XDocument document,
+            XNamespace types,
+            string partName,
+            string contentType)
+        {
+            XElement existing = document.Root
+                .Elements(types + "Override")
+                .FirstOrDefault(element => string.Equals(
+                    (string)element.Attribute("PartName"),
+                    partName,
+                    StringComparison.OrdinalIgnoreCase));
+            if (existing != null)
+            {
+                existing.SetAttributeValue("ContentType", contentType);
+                return;
+            }
+
+            document.Root.Add(new XElement(
+                types + "Override",
+                new XAttribute("PartName", partName),
+                new XAttribute("ContentType", contentType)));
+        }
+
+        private static string StripXmlDeclaration(string xml)
+        {
+            if (string.IsNullOrWhiteSpace(xml))
+                return xml;
+
+            return Regex.Replace(xml, @"^\s*<\?xml[^>]*\?>", string.Empty).Trim();
+        }
+        private static string ReadEmbeddedText(string resourceName)
+        {
+            Assembly assembly = typeof(VsdxXmlRenderer).Assembly;
+            using Stream stream = assembly.GetManifestResourceStream(resourceName);
+            if (stream == null)
+                throw new InvalidOperationException("Embedded resource was not found: " + resourceName);
+
+            using var reader = new StreamReader(stream, Encoding.UTF8);
+            return reader.ReadToEnd();
+        }
         private static XDocument NewDocument(XElement root)
         {
             return new XDocument(
