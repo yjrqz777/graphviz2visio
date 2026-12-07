@@ -14,5 +14,9 @@
     <EmbeddedResource Include="..\..\template\base-easy.vsdx"
                       Link="Templates\base-easy.vsdx"
                       LogicalName="Graphviz2Visio.Vsdx.Templates.base-easy.vsdx" />
+    <EmbeddedResource Include="Templates\connector-master.xml"
+                      LogicalName="Graphviz2Visio.Vsdx.Templates.connector-master.xml" />
+    <EmbeddedResource Include="Templates\connector-master-contents.xml"
+                      LogicalName="Graphviz2Visio.Vsdx.Templates.connector-master-contents.xml" />
   </ItemGroup>
 </Project>
