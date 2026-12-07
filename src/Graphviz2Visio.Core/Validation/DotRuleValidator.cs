@@ -179,13 +179,36 @@ namespace Graphviz2Visio.Core.Validation
                 if (decisionEdge)
                     continue;
 
-                if (!auxiliary &&
+                bool sideContinuation = false;
+                if ((string.Equals(edge.TailPort, "e", StringComparison.OrdinalIgnoreCase) &&
+                     string.Equals(edge.HeadPort, "w", StringComparison.OrdinalIgnoreCase)) ||
+                    (string.Equals(edge.TailPort, "w", StringComparison.OrdinalIgnoreCase) &&
+                     string.Equals(edge.HeadPort, "e", StringComparison.OrdinalIgnoreCase)))
+                {
+                    foreach (DotEdge parent in edges)
+                    {
+                        if (parent.To != edge.From)
+                            continue;
+
+                        DotNode parentSource;
+                        if (nodes.TryGetValue(parent.From, out parentSource) &&
+                            parentSource.Shape == "diamond" &&
+                            (string.Equals(parent.TailPort, "e", StringComparison.OrdinalIgnoreCase) ||
+                             string.Equals(parent.TailPort, "w", StringComparison.OrdinalIgnoreCase)))
+                        {
+                            sideContinuation = true;
+                            break;
+                        }
+                    }
+                }
+
+                if (!auxiliary && !sideContinuation &&
                     (!string.Equals(edge.TailPort, "s", StringComparison.OrdinalIgnoreCase) ||
                      !string.Equals(edge.HeadPort, "n", StringComparison.OrdinalIgnoreCase)))
                 {
                     result.Add(
                         "dot.main.ports",
-                        "普通主流程边必须使用 tailport=s, headport=n。",
+                        "普通主流程边必须使用 tailport=s, headport=n；侧分支行内的后续边使用 e→w 或 w→e。",
                         edge: edgeName);
                 }
             }
@@ -317,23 +340,44 @@ namespace Graphviz2Visio.Core.Validation
                 }
 
                 bool valid = false;
-                if (members.Count == 2)
+                if (members.Count == 2 || members.Count == 3)
                 {
-                    DotNode decision = nodes[members[0]].Shape == "diamond"
-                        ? nodes[members[0]]
-                        : nodes[members[1]].Shape == "diamond" ? nodes[members[1]] : null;
-                    string sideNode = decision == null
-                        ? null
-                        : members.FirstOrDefault(id => id != decision.Id);
-                    valid = decision != null && edges.Any(e =>
-                        e.From == decision.Id && e.To == sideNode && (e.TailPort == "e" || e.TailPort == "w"));
+                    DotNode decision = members
+                        .Select(id => nodes[id])
+                        .FirstOrDefault(node => node.Shape == "diamond");
+                    if (decision != null)
+                    {
+                        List<string> others = members.Where(id => id != decision.Id).ToList();
+                        string sideNode = others.FirstOrDefault(id => edges.Any(e =>
+                            e.From == decision.Id &&
+                            e.To == id &&
+                            (e.TailPort == "e" || e.TailPort == "w")));
+                        if (sideNode != null)
+                        {
+                            if (members.Count == 2)
+                            {
+                                valid = true;
+                            }
+                            else
+                            {
+                                string terminal = others.FirstOrDefault(id => id != sideNode);
+                                bool sideConnectsTerminal = terminal != null && edges.Any(e =>
+                                    e.From == sideNode &&
+                                    e.To == terminal &&
+                                    (e.TailPort == "e" || e.TailPort == "w"));
+                                bool terminalIsDeadEnd = terminal != null && !edges.Any(e =>
+                                    e.From == terminal && !e.ConstraintFalse);
+                                valid = sideConnectsTerminal && terminalIsDeadEnd;
+                            }
+                        }
+                    }
                 }
 
                 if (!valid)
                 {
                     result.Add(
                         "dot.rank-same.invalid",
-                        "rank=same 只能包含一个判断节点和它的一个直接侧分支节点。",
+                        "rank=same 只能包含一个判断节点、它的直接侧分支节点，以及该侧分支无出口的结束节点。",
                         edge: string.Join(",", members));
                 }
             }
