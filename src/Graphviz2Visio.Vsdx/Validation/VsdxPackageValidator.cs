@@ -213,6 +213,7 @@ namespace Graphviz2Visio.Vsdx.Validation
 
             ValidateEdgeConnections(document.Root, visio, edges, nodes, pageName, result);
             ValidateConnectorRouting(visio, edges, pageName, result);
+            ValidateConnectorText(visio, edges, pageName, result);
 
             foreach (XElement edge in edges)
             {
@@ -246,6 +247,7 @@ namespace Graphviz2Visio.Vsdx.Validation
             foreach (XElement edge in edges)
             {
                 string edgeId = (string)edge.Attribute("ID") ?? string.Empty;
+                string edgeName = (string)edge.Attribute("NameU") ?? string.Empty;
                 List<XElement> endpointConnections = connects
                     .Where(connect => string.Equals(
                         (string)connect.Attribute("FromSheet"),
@@ -266,46 +268,95 @@ namespace Graphviz2Visio.Vsdx.Validation
                     .ToList();
 
                 ValidateEndpointConnection(
-                    beginConnections, nodeIds, edgeId, "BeginX", pageName, result);
+                    beginConnections, nodeIds, edge, visio, "Begin", pageName, result);
                 ValidateEndpointConnection(
-                    endConnections, nodeIds, edgeId, "EndX", pageName, result);
+                    endConnections, nodeIds, edge, visio, "End", pageName, result);
 
                 if (endpointConnections.Count != 2)
                     result.Add("vsdx.edge.connections.count",
                         "页面 '" + pageName + "' 的边必须恰有两个节点粘附关系。",
-                        edge: (string)edge.Attribute("NameU"));
+                        edge: edgeName);
             }
         }
 
         private static void ValidateEndpointConnection(
             IList<XElement> connections,
             ISet<string> nodeIds,
-            string edgeId,
+            XElement edge,
+            XNamespace visio,
             string endpoint,
             string pageName,
             ValidationResult result)
         {
-            string edgeName = "Edge_" + edgeId;
+            string edgeName = (string)edge.Attribute("NameU") ?? string.Empty;
+            string endpointCell = endpoint + "X";
             if (connections.Count != 1)
             {
                 result.Add("vsdx.edge.connection.endpoint",
-                    "页面 '" + pageName + "' 的边端点缺少唯一的节点粘附关系: " + endpoint,
+                    "页面 '" + pageName + "' 的边端点缺少唯一的节点粘附关系: " + endpointCell,
                     edge: edgeName);
                 return;
             }
 
             XElement connect = connections[0];
             string targetId = (string)connect.Attribute("ToSheet") ?? string.Empty;
-            if (!nodeIds.Contains(targetId) ||
-                !string.Equals((string)connect.Attribute("ToCell"), "PinX", StringComparison.Ordinal) ||
-                !string.Equals((string)connect.Attribute("ToPart"), "3", StringComparison.Ordinal))
+            string toCell = (string)connect.Attribute("ToCell") ?? string.Empty;
+            int toPart;
+            bool parsedPart = int.TryParse(
+                (string)connect.Attribute("ToPart"),
+                NumberStyles.Integer,
+                CultureInfo.InvariantCulture,
+                out toPart);
+            bool validConnectionPoint = parsedPart &&
+                toCell.StartsWith("Connections.X", StringComparison.Ordinal) &&
+                toCell.Length > "Connections.X".Length &&
+                toPart == 99 + int.Parse(
+                    toCell.Substring("Connections.X".Length),
+                    CultureInfo.InvariantCulture);
+
+            if (!nodeIds.Contains(targetId) || !validConnectionPoint)
             {
                 result.Add("vsdx.edge.connection.target",
                     "页面 '" + pageName + "' 的边端点没有粘附到有效节点。",
                     edge: edgeName);
             }
+
+            if (!HasCellFormula(visio, edge, endpoint + "X", "PAR(PNT(") ||
+                !HasCellFormula(visio, edge, endpoint + "Y", "PAR(PNT(") ||
+                !HasCellFormula(visio, edge, endpoint + "X", "!Connections.X"))
+            {
+                result.Add("vsdx.edge.connection.formula",
+                    "页面 '" + pageName + "' 的边端点没有粘附公式，移动节点时连线不会跟随。",
+                    edge: edgeName);
+            }
+
+            string triggerCell = endpoint == "Begin" ? "BegTrigger" : "EndTrigger";
+            if (!HasCellFormula(visio, edge, triggerCell, "Sheet." + targetId + "!EventXFMod"))
+            {
+                result.Add("vsdx.edge.connection.trigger",
+                    "页面 '" + pageName + "' 的边缺少目标节点位置触发器: " + triggerCell,
+                    edge: edgeName);
+            }
         }
 
+        private static bool HasCellFormula(
+            XNamespace visio,
+            XElement shape,
+            string cellName,
+            string expectedFragment)
+        {
+            XElement cell = shape
+                .Elements(visio + "Cell")
+                .FirstOrDefault(element => string.Equals(
+                    (string)element.Attribute("N"),
+                    cellName,
+                    StringComparison.Ordinal));
+            if (cell == null)
+                return false;
+
+            string formula = (string)cell.Attribute("F") ?? string.Empty;
+            return formula.IndexOf(expectedFragment, StringComparison.OrdinalIgnoreCase) >= 0;
+        }
         private static void ValidateConnectorRouting(
             XNamespace visio,
             IList<XElement> edges,
@@ -315,29 +366,33 @@ namespace Graphviz2Visio.Vsdx.Validation
             foreach (XElement edge in edges)
             {
                 string edgeName = (string)edge.Attribute("NameU") ?? string.Empty;
-                XElement layout = edge.Elements(visio + "Section")
+
+                XElement legacyLayout = edge
+                    .Elements(visio + "Section")
                     .FirstOrDefault(section => string.Equals(
                         (string)section.Attribute("N"),
                         "ShapeLayout",
                         StringComparison.Ordinal));
-                XElement row = layout == null
-                    ? null
-                    : layout.Elements(visio + "Row").FirstOrDefault();
+                if (legacyLayout != null)
+                {
+                    result.Add("vsdx.edge.routing.section",
+                        "页面 '" + pageName + "' 把路由配置写进了 ShapeLayout 节，Visio 不会读取。",
+                        edge: edgeName);
+                }
+
                 double reroute;
                 double routeStyle;
-                if (row == null ||
-                    !TryGetCell(row, visio, "ConFixedCode", out reroute) ||
-                    !TryGetCell(row, visio, "ShapeRouteStyle", out routeStyle) ||
-                    Math.Abs(reroute - 1) >= Epsilon ||
+                if (!TryGetCell(edge, visio, "ConFixedCode", out reroute) ||
+                    !TryGetCell(edge, visio, "ShapeRouteStyle", out routeStyle) ||
+                    Math.Abs(reroute) >= Epsilon ||
                     Math.Abs(routeStyle - 1) >= Epsilon)
                 {
                     result.Add("vsdx.edge.routing.glue",
-                        "页面 '" + pageName + "' 的边未设置按需直角重路由。",
+                        "页面 '" + pageName + "' 的边未设置随节点移动自由重路由的直角连线。",
                         edge: edgeName);
                 }
             }
         }
-
         private static void ValidateEdgeGeometry(
             XNamespace visio,
             XElement edge,
@@ -397,7 +452,10 @@ namespace Graphviz2Visio.Vsdx.Validation
                 return;
             }
 
-            double angle = Math.Atan2(endY - beginY, endX - beginX);
+            double angleCell;
+            double angle = TryGetCell(edge, visio, "Angle", out angleCell)
+                ? angleCell
+                : Math.Atan2(endY - beginY, endX - beginX);
             double cos = Math.Cos(angle);
             double sin = Math.Sin(angle);
             var points = new List<Pt>();
@@ -453,7 +511,9 @@ namespace Graphviz2Visio.Vsdx.Validation
             }
 
             double endArrow;
-            if (!TryGetCell(edge, visio, "EndArrow", out endArrow) || endArrow < Epsilon)
+            bool inheritsArrow = edge.Attribute("Master") != null;
+            if (!inheritsArrow &&
+                (!TryGetCell(edge, visio, "EndArrow", out endArrow) || endArrow < Epsilon))
             {
                 result.Add(
                     "vsdx.edge.arrow.missing",
@@ -462,6 +522,33 @@ namespace Graphviz2Visio.Vsdx.Validation
             }
         }
 
+        private static void ValidateConnectorText(
+            XNamespace visio,
+            IList<XElement> edges,
+            string pageName,
+            ValidationResult result)
+        {
+            foreach (XElement edge in edges)
+            {
+                string text = edge.Element(visio + "Text") == null
+                    ? string.Empty
+                    : edge.Element(visio + "Text").Value;
+                if (string.IsNullOrWhiteSpace(text))
+                    continue;
+
+                bool hasPin =
+                    edge.Elements(visio + "Cell").Any(cell =>
+                        string.Equals((string)cell.Attribute("N"), "TxtPinX", StringComparison.Ordinal)) &&
+                    edge.Elements(visio + "Cell").Any(cell =>
+                        string.Equals((string)cell.Attribute("N"), "TxtPinY", StringComparison.Ordinal));
+                if (!hasPin)
+                {
+                    result.Add("vsdx.edge.text.anchor",
+                        "页面 '" + pageName + "' 的连线文字缺少定位单元格，文字会随连线缩放而漂移。",
+                        edge: (string)edge.Attribute("NameU"));
+                }
+            }
+        }
         private static bool SamePoint(Pt left, Pt right)
         {
             return Math.Abs(left.X - right.X) < Epsilon &&
