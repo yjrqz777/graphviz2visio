@@ -1,8 +1,11 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Text.Json;
+using Graphviz2Visio.Core.Models;
 using Graphviz2Visio.Core.Parsing;
 using Graphviz2Visio.Core.Validation;
 using Graphviz2Visio.Core.Utils;
@@ -33,6 +36,9 @@ namespace Graphviz2Visio.Cli
                     case "dot2plain":
                     case "to-plain":
                         return RunDot2Plain(args);
+
+                    case "compose-plain":
+                        return RunComposePlain(args);
 
                     case "plain2visio":
                     case "to-visio":
@@ -95,6 +101,100 @@ namespace Graphviz2Visio.Cli
             return 0;
         }
 
+        private static int RunComposePlain(string[] args)
+        {
+            if (args.Length < 4)
+            {
+                Console.WriteLine("参数不足。");
+                Console.WriteLine("用法: Graphviz2Visio.Cli compose-plain <output.plain> --panel <input.plain> [--level 1..4] [--title 标题] [--panel ...]");
+                return 1;
+            }
+
+            string outputPlain = args[1];
+            var panels = new List<PlainPanelSpec>();
+            PlainPanelSpec current = null;
+
+            for (int index = 2; index < args.Length; index++)
+            {
+                string argument = args[index];
+                if (argument.Equals("--panel", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (index + 1 >= args.Length || args[index + 1].StartsWith("--", StringComparison.Ordinal))
+                    {
+                        Console.WriteLine("--panel 后必须提供 plain 输入路径。");
+                        return 1;
+                    }
+
+                    current = new PlainPanelSpec
+                    {
+                        PlainPath = args[++index],
+                        Level = 1
+                    };
+                    panels.Add(current);
+                    continue;
+                }
+
+                if (argument.Equals("--level", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (current == null)
+                    {
+                        Console.WriteLine("--level 必须跟在 --panel 之后。");
+                        return 1;
+                    }
+                    if (index + 1 >= args.Length ||
+                        !int.TryParse(args[index + 1], NumberStyles.Integer, CultureInfo.InvariantCulture, out int level))
+                    {
+                        Console.WriteLine("--level 必须为 1 到 4 的整数。");
+                        return 1;
+                    }
+                    if (level < 1 || level > PlainComposer.MaxLevel)
+                    {
+                        Console.WriteLine("层级超出限制：只允许 1 到 " + PlainComposer.MaxLevel + " 级。");
+                        return 1;
+                    }
+
+                    current.Level = level;
+                    index++;
+                    continue;
+                }
+
+                if (argument.Equals("--title", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (current == null)
+                    {
+                        Console.WriteLine("--title 必须跟在 --panel 之后。");
+                        return 1;
+                    }
+                    if (index + 1 >= args.Length || args[index + 1].StartsWith("--", StringComparison.Ordinal))
+                    {
+                        Console.WriteLine("--title 后必须提供面板标题。");
+                        return 1;
+                    }
+
+                    current.Title = args[++index];
+                    continue;
+                }
+
+                Console.WriteLine("未知参数: " + argument);
+                return 1;
+            }
+
+            if (panels.Count == 0)
+            {
+                Console.WriteLine("至少需要通过 --panel 指定一个 plain 输入文件。");
+                return 1;
+            }
+
+            GraphInfo composed = PlainComposer.Compose(panels);
+            PlainComposer.WritePlain(composed, outputPlain);
+            Console.WriteLine("已拼版生成 plain: " + Path.GetFullPath(outputPlain));
+            Console.WriteLine("面板数量: " + panels.Count);
+            Console.WriteLine("画布尺寸(英寸): " +
+                composed.Width.ToString("0.##", CultureInfo.InvariantCulture) + " x " +
+                composed.Height.ToString("0.##", CultureInfo.InvariantCulture));
+            return 0;
+        }
+
         private static int RunPlain2Visio(string[] args, bool useComRenderer)
         {
             if (args.Length < 3)
@@ -128,13 +228,14 @@ namespace Graphviz2Visio.Cli
             if (args.Length < 4)
             {
                 Console.WriteLine("参数不足。");
-                Console.WriteLine("用法: Graphviz2Visio.Cli plain2visio-batch output.vsdx input1.plain [input2.plain ...] --page-name 中文标题1 [--page-name 中文标题2 ...] [--visible]");
+                Console.WriteLine("用法: Graphviz2Visio.Cli plain2visio-batch output.vsdx input1.plain [input2.plain ...] --page-name 中文标题1 [--page-name 中文标题2 ...] [--links links.json] [--visible]");
                 return 1;
             }
 
             string vsdxFile = args[1];
             var plainFiles = new System.Collections.Generic.List<string>();
             var pageNames = new System.Collections.Generic.List<string>();
+            string linksFile = null;
             bool visible = false;
 
             for (int index = 2; index < args.Length; index++)
@@ -155,6 +256,18 @@ namespace Graphviz2Visio.Cli
                     }
 
                     pageNames.Add(args[++index]);
+                    continue;
+                }
+
+                if (argument.Equals("--links", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (index + 1 >= args.Length || args[index + 1].StartsWith("--", StringComparison.Ordinal))
+                    {
+                        Console.WriteLine("--links 后必须提供跳转配置 JSON 路径。");
+                        return 1;
+                    }
+
+                    linksFile = args[++index];
                     continue;
                 }
 
@@ -179,19 +292,28 @@ namespace Graphviz2Visio.Cli
                 return 1;
             }
 
+            PageLinkManifest linkManifest = string.IsNullOrWhiteSpace(linksFile)
+                ? null
+                : PageLinkManifest.LoadFromFile(linksFile);
+
             if (useComRenderer)
             {
                 VisioRenderer.RenderPlainFilesToVisio(plainFiles, vsdxFile, visible, pageNames);
             }
             else
             {
-                VsdxXmlRenderer.RenderPlainFilesToVsdx(plainFiles, vsdxFile, pageNames);
+                VsdxXmlRenderer.RenderPlainFilesToVsdx(plainFiles, vsdxFile, pageNames, linkManifest);
                 if (visible)
                     OpenFile(vsdxFile);
             }
 
             Console.WriteLine("已生成 Visio: " + Path.GetFullPath(vsdxFile));
             Console.WriteLine("页面数量: " + plainFiles.Count);
+            if (linkManifest != null)
+            {
+                Console.WriteLine("跨页跳转数: " + linkManifest.Links.Count +
+                    "，返回导航页数: " + linkManifest.Parents.Count);
+            }
             return 0;
         }
 
@@ -287,8 +409,9 @@ namespace Graphviz2Visio.Cli
             Console.WriteLine();
             Console.WriteLine("命令：");
             Console.WriteLine("  dot2plain    <input.dot>   <output.plain>");
+            Console.WriteLine("  compose-plain <output.plain> --panel <input.plain> [--level 1..4] [--title <标题>] [--panel ...]");
             Console.WriteLine("  plain2visio  <input.plain> <output.vsdx> [--visible]");
-            Console.WriteLine("  plain2visio-batch <output.vsdx> <input1.plain> [input2.plain ...] --page-name <中文标题1> [--page-name <中文标题2> ...] [--visible]");
+            Console.WriteLine("  plain2visio-batch <output.vsdx> <input1.plain> [input2.plain ...] --page-name <中文标题1> [--page-name <中文标题2> ...] [--links <links.json>] [--visible]");
             Console.WriteLine("  plain2visio-com <input.plain> <output.vsdx> [--visible]");
             Console.WriteLine("  plain2visio-com-batch <output.vsdx> <input1.plain> [...] --page-name <标题> [...]");
             Console.WriteLine("  validate-dot <input.dot>");
@@ -299,6 +422,7 @@ namespace Graphviz2Visio.Cli
             Console.WriteLine();
             Console.WriteLine("示例：");
             Console.WriteLine("  Graphviz2Visio.Cli dot2plain samples\\flow.dot samples\\flow.plain");
+            Console.WriteLine("  Graphviz2Visio.Cli compose-plain output\\task.plain --panel output\\l1.plain --level 1 --title \"主流程\" --panel output\\l2.plain --level 2 --title \"子流程\"");
             Console.WriteLine("  Graphviz2Visio.Cli plain2visio samples\\flow.plain output\\flow.vsdx");
         }
     }
