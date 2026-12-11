@@ -78,7 +78,9 @@ $publishArgs = @(
     "-c", $Configuration,
     "-r", $Runtime,
     "--self-contained", $selfContainedValue,
-    "-o", $OutputDir
+    "-o", $OutputDir,
+    "-p:EnableSourceControlManagerQueries=false",
+    "-p:IncludeSourceRevisionInInformationalVersion=false"
 )
 
 if ($Standalone) {
